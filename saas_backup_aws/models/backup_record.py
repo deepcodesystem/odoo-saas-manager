@@ -8,6 +8,9 @@ from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
 
+# Durée de validité (s) de l'URL d'envoi : couvre le temps du dump
+UPLOAD_URL_VALIDITY = 6 * 3600
+
 
 class SaaSBackupRecord(models.Model):
     _name = 'saas.backup.record'
@@ -30,7 +33,8 @@ class SaaSBackupRecord(models.Model):
     s3_bucket = fields.Char(string='S3 Bucket', readonly=True)
     s3_key = fields.Char(string='S3 Key', readonly=True)
     s3_region = fields.Char(string='S3 Region', readonly=True)
-    size_bytes = fields.Integer(string='Size (bytes)', readonly=True)
+    # Float : un Integer PostgreSQL déborde au-delà de 2 Go
+    size_bytes = fields.Float(string='Size (bytes)', digits=(16, 0), readonly=True)
     url = fields.Char(string='S3 URL', readonly=True)
     message = fields.Text(string='Message')
     started_at = fields.Datetime(string='Started At')
@@ -111,14 +115,38 @@ class SaaSBackupService(models.AbstractModel):
 
     def _s3_client(self, conf):
         import boto3
+        from botocore.config import Config
         return boto3.client(
             's3',
             region_name=conf['region'],
+            # Point d'accès régional : une URL pré-signée ne suit pas les redirections S3
+            endpoint_url=f"https://s3.{conf['region']}.amazonaws.com",
+            config=Config(signature_version='s3v4'),
             aws_access_key_id=conf['access'],
             aws_secret_access_key=conf['secret'],
         )
 
-    def _call_backup_rpc(self, instance):
+    def _prepare_upload(self, conf, key):
+        """URL S3 pré-signée : l'instance envoie son archive directement à S3,
+        sans connaître les clés AWS."""
+        headers = {'x-amz-server-side-encryption': 'AES256'}
+        url = self._s3_client(conf).generate_presigned_url(
+            'put_object',
+            Params={
+                'Bucket': conf['bucket'],
+                'Key': key,
+                'ServerSideEncryption': 'AES256',
+            },
+            ExpiresIn=UPLOAD_URL_VALIDITY,
+        )
+        return {'url': url, 'headers': headers}
+
+    def _call_backup_rpc(self, instance, upload):
+        """Demande la sauvegarde à l'instance.
+
+        :return: ``{'size': int}`` si l'instance a envoyé l'archive à S3, ou
+            l'archive (bytes) si son module est antérieur à l'envoi direct.
+        """
         base_url = instance.server_id.server_url.rstrip('/')
         rpc_url = f"{base_url}/jsonrpc"
         payload = {
@@ -127,18 +155,31 @@ class SaaSBackupService(models.AbstractModel):
             'params': {
                 'service': 'db',
                 'method': 'backup',
-                'args': [instance.server_id.master_password, instance.database_name, 'zip'],
+                'args': [instance.server_id.master_password, instance.database_name, 'zip', upload],
             },
             'id': 1,
         }
-        resp = requests.post(rpc_url, json=payload, timeout=600, verify=False)
+        try:
+            resp = requests.post(rpc_url, json=payload, timeout=600, verify=False)
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ConnectionError) as exc:
+            raise UserError(_(
+                'The instance closed the connection before the end of the backup of %(db)s: %(error)s\n'
+                'Check that saas_backup_aws is up to date on the instance server, '
+                'then its Odoo and proxy logs.',
+                db=instance.database_name, error=exc,
+            )) from exc
         resp.raise_for_status()
         data = resp.json()
-        if 'error' in data and data['error']:
-            raise UserError(data['error'].get('message') or _('Backup RPC error'))
+        if data.get('error'):
+            error = data['error']
+            detail = error.get('data') or {}
+            raise UserError(
+                detail.get('message') or detail.get('name') or error.get('message') or _('Backup RPC error'))
         result = data.get('result')
         if not result:
             raise UserError(_('Empty backup payload'))
+        if isinstance(result, dict):
+            return result
         try:
             return base64.b64decode(result)
         except Exception as exc:
@@ -146,17 +187,20 @@ class SaaSBackupService(models.AbstractModel):
 
     def perform_backup(self, record):
         conf = self._get_conf()
-        content = self._call_backup_rpc(record.instance_id)
-        size = len(content)
         now = fields.Datetime.now()
         key = f"{conf['prefix']}/{record.instance_id.database_name}/{now.strftime('%Y/%m/%d')}/{record.instance_id.database_name}-{now.strftime('%Y%m%d-%H%M%S')}.zip"
-        client = self._s3_client(conf)
-        client.put_object(
-            Bucket=conf['bucket'],
-            Key=key,
-            Body=content,
-            ServerSideEncryption='AES256',
-        )
+        result = self._call_backup_rpc(record.instance_id, self._prepare_upload(conf, key))
+        if isinstance(result, dict):
+            size = result['size']
+        else:
+            # Instance pas encore à jour : l'archive revient dans la réponse
+            size = len(result)
+            self._s3_client(conf).put_object(
+                Bucket=conf['bucket'],
+                Key=key,
+                Body=result,
+                ServerSideEncryption='AES256',
+            )
         self._apply_retention(record.instance_id, conf, keep_key=key)
         return {
             'bucket': conf['bucket'],
