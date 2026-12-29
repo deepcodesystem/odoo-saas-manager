@@ -3,7 +3,7 @@
 
 {
     'name': 'SaaS Backup AWS',
-    'version': '18.0.1.0.0',
+    'version': '18.0.1.1.0',
     'summary': 'Agent de sauvegarde pour AWS',
     'category': 'Administration',
     'author': 'DeepCode',
